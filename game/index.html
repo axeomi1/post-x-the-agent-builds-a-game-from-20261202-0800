@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Star Dodge — one button, dodge the falling stars, grab the coins</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #070312; overflow: hidden; }
+  body { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #070312; touch-action: none; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 18px; text-align: center;
+    color: #9d8cff; font-size: 14px; letter-spacing: 2px; pointer-events: none;
+    text-shadow: 0 0 12px rgba(157, 140, 255, .8);
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="540" height="960"></canvas></div>
+<div id="hint">TAP / CLICK / SPACE — FLIP DIRECTION</div>
+<script>
+'use strict';
+// STAR DODGE — built from one prompt:
+// "Build me a tiny browser game: one button, dodge the falling stars, grab the coins."
+// One button only: every tap / click / Space flips the ship's direction.
+// Dodge the falling meteors, grab the falling coins, survive as long as you can.
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const FLOOR = H - 110;                 // ship's flight line
+const SHIP_R = 22;
+
+// Fit the 540x960 stage into any window while keeping its shape.
+function fit() {
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = (W * s) + 'px';
+  canvas.style.height = (H * s) + 'px';
+}
+window.addEventListener('resize', fit);
+fit();
+
+// --- background stars (fixed, twinkling) ---
+const bgStars = [];
+for (let i = 0; i < 110; i++) {
+  bgStars.push({ x: Math.random() * W, y: Math.random() * H, r: Math.random() * 1.8 + 0.4,
+                 p: Math.random() * Math.PI * 2, s: 0.5 + Math.random() * 2 });
+}
+
+// --- game state ---
+const state = {
+  mode: 'title',        // 'title' | 'play' | 'over'
+  t: 0,                 // seconds since mode started
+  score: 0,
+  coins: 0,
+  best: 0,
+  speed: 1,             // difficulty ramp
+  spawnT: 0,
+  ship: { x: W / 2, dir: 1, vx: 300, tilt: 0 },
+  meteors: [],          // {x, y, r, vy, rot, vr}
+  coinsArr: [],         // {x, y, r, vy, bob}
+  parts: [],            // particles {x, y, vx, vy, life, max, color, r}
+  floats: [],           // score popups {x, y, text, life}
+  shake: 0,
+};
+try { state.best = Number(localStorage.getItem('star-dodge-best') || 0); } catch (e) { state.best = 0; }
+
+const DEMO = new URLSearchParams(location.search).has('demo'); // demo bot plays itself
+
+function reset() {
+  state.mode = 'play'; state.t = 0; state.score = 0; state.coins = 0; state.speed = 1;
+  state.spawnT = 0; state.meteors = []; state.coinsArr = []; state.parts = []; state.floats = [];
+  state.ship = { x: W / 2, dir: 1, vx: 300, tilt: 0 };
+}
+
+function flip() {
+  if (state.mode === 'title') { reset(); return; }
+  if (state.mode === 'over') { reset(); return; }
+  state.ship.dir *= -1;
+  burst(state.ship.x, FLOOR, 6, '#8f7bff');
+}
+
+// --- spawning ---
+function spawnMeteor() {
+  const r = 16 + Math.random() * 16;
+  state.meteors.push({
+    x: 30 + Math.random() * (W - 60), y: -40,
+    r, vy: (150 + Math.random() * 90) * state.speed,
+    rot: Math.random() * Math.PI * 2, vr: (Math.random() - 0.5) * 3,
+  });
+}
+function spawnCoin() {
+  state.coinsArr.push({
+    x: 30 + Math.random() * (W - 60), y: -30, r: 13,
+    vy: (130 + Math.random() * 60) * state.speed, bob: Math.random() * Math.PI * 2,
+  });
+}
+
+function burst(x, y, n, color) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 60 + Math.random() * 160;
+    state.parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40,
+                       life: 0.5 + Math.random() * 0.4, max: 0.9, color, r: 2 + Math.random() * 3 });
+  }
+}
+
+// --- demo bot: flips when a meteor is about to land where the ship is heading ---
+function demoThink(dt) {
+  const s = state.ship;
+  for (const m of state.meteors) {
+    const dy = FLOOR - m.y;
+    if (dy > 0 && dy < 260) {                       // meteor closing in on the floor
+      const timeToFloor = dy / m.vy;
+      const futureX = s.x + s.dir * s.vx * timeToFloor;
+      const danger = Math.abs(m.x - futureX) < m.r + SHIP_R + 26 ||
+                     Math.abs(m.x - s.x) < m.r + SHIP_R + 10;
+      if (danger) { flip(); return; }
+    }
+  }
+  // drift toward the nearest coin when the sky is clear
+  let best = null, bd = 1e9;
+  for (const c of state.coinsArr) {
+    const d = Math.abs(c.x - s.x);
+    if (d < bd) { bd = d; best = c; }
+  }
+  if (best && bd > 30) {
+    const want = best.x > s.x ? 1 : -1;
+    if (want !== s.dir) flip();
+  }
+}
+
+// --- update ---
+function update(dt) {
+  state.t += dt;
+  state.speed = 1 + Math.min(1.6, state.t / 45);    // ramps up over 45 s
+  state.score += dt * 10 * state.speed;
+
+  if (DEMO && state.mode === 'play') demoThink(dt);
+
+  // ship
+  const s = state.ship;
+  s.x += s.dir * s.vx * dt;
+  if (s.x < SHIP_R + 8) { s.x = SHIP_R + 8; s.dir = 1; }
+  if (s.x > W - SHIP_R - 8) { s.x = W - SHIP_R - 8; s.dir = -1; }
+  s.tilt += ((s.dir * 0.35) - s.tilt) * Math.min(1, dt * 10);
+  // engine trail
+  if (Math.random() < 0.6) {
+    state.parts.push({ x: s.x - s.dir * 10 + (Math.random() - 0.5) * 8, y: FLOOR + 22,
+                       vx: (Math.random() - 0.5) * 30, vy: 90 + Math.random() * 60,
+                       life: 0.3, max: 0.3, color: '#ff9d5c', r: 2.5 });
+  }
+
+  // spawns
+  state.spawnT -= dt;
+  if (state.spawnT <= 0) {
+    state.spawnT = Math.max(0.32, 0.85 - state.t * 0.008) * (0.7 + Math.random() * 0.6);
+    if (Math.random() < 0.62) spawnMeteor(); else spawnCoin();
+    if (Math.random() < 0.25) spawnCoin();
+  }
+
+  // meteors
+  for (let i = state.meteors.length - 1; i >= 0; i--) {
+    const m = state.meteors[i];
+    m.y += m.vy * dt; m.rot += m.vr * dt;
+    if (m.y - m.r > H) { state.meteors.splice(i, 1); continue; }
+    const dx = m.x - s.x, dy = m.y - FLOOR;
+    if (dx * dx + dy * dy < (m.r + SHIP_R - 6) * (m.r + SHIP_R - 6)) {
+      // hit!
+      burst(s.x, FLOOR, 40, '#ff5c5c');
+      burst(s.x, FLOOR, 24, '#ffb35c');
+      state.shake = 14;
+      state.meteors.splice(i, 1);
+      gameOver();
+      return;
+    }
+  }
+  // coins
+  for (let i = state.coinsArr.length - 1; i >= 0; i--) {
+    const c = state.coinsArr[i];
+    c.y += c.vy * dt; c.bob += dt * 5;
+    if (c.y - c.r > H) { state.coinsArr.splice(i, 1); continue; }
+    const dx = c.x - s.x, dy = c.y - FLOOR;
+    if (dx * dx + dy * dy < (c.r + SHIP_R + 4) * (c.r + SHIP_R + 4)) {
+      state.coins++;
+      state.score += 50;
+      burst(c.x, c.y, 14, '#ffd94d');
+      state.floats.push({ x: c.x, y: c.y - 10, text: '+50', life: 0.8 });
+      state.coinsArr.splice(i, 1);
+    }
+  }
+  // particles + floats
+  for (let i = state.parts.length - 1; i >= 0; i--) {
+    const p = state.parts[i];
+    p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 60 * dt;
+    if (p.life <= 0) state.parts.splice(i, 1);
+  }
+  for (let i = state.floats.length - 1; i >= 0; i--) {
+    const f = state.floats[i];
+    f.life -= dt; f.y -= 40 * dt;
+    if (f.life <= 0) state.floats.splice(i, 1);
+  }
+  if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 40);
+}
+
+function gameOver() {
+  state.mode = 'over'; state.t = 0;
+  const sc = Math.floor(state.score);
+  if (sc > state.best) {
+    state.best = sc;
+    try { localStorage.setItem('star-dodge-best', String(sc)); } catch (e) {}
+  }
+}
+
+// --- drawing ---
+function drawShip(x, y, tilt, scale) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(tilt);
+  ctx.scale(scale, scale);
+  // glow
+  ctx.shadowColor = '#7b5cff'; ctx.shadowBlur = 24;
+  // body
+  const g = ctx.createLinearGradient(0, -26, 0, 22);
+  g.addColorStop(0, '#cfc4ff'); g.addColorStop(0.5, '#8f7bff'); g.addColorStop(1, '#5a3fd4');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(0, -26); ctx.quadraticCurveTo(16, -6, 14, 14); ctx.quadraticCurveTo(0, 22, -14, 14);
+  ctx.quadraticCurveTo(-16, -6, 0, -26);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  // window
+  ctx.fillStyle = '#bfe9ff';
+  ctx.beginPath(); ctx.arc(0, -4, 6.5, 0, Math.PI * 2); ctx.fill();
+  // fins
+  ctx.fillStyle = '#ff5c8a';
+  ctx.beginPath(); ctx.moveTo(-13, 8); ctx.lineTo(-24, 24); ctx.lineTo(-10, 20); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(13, 8); ctx.lineTo(24, 24); ctx.lineTo(10, 20); ctx.closePath(); ctx.fill();
+  // flame
+  const fl = 12 + Math.random() * 10;
+  const fg = ctx.createLinearGradient(0, 20, 0, 20 + fl + 12);
+  fg.addColorStop(0, '#ffe08a'); fg.addColorStop(0.6, '#ff9d5c'); fg.addColorStop(1, 'rgba(255,92,92,0)');
+  ctx.fillStyle = fg;
+  ctx.beginPath(); ctx.moveTo(-6, 20); ctx.lineTo(0, 20 + fl + 12); ctx.lineTo(6, 20); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawMeteor(m) {
+  ctx.save();
+  ctx.translate(m.x, m.y); ctx.rotate(m.rot);
+  ctx.shadowColor = '#ff7a3c'; ctx.shadowBlur = 18;
+  const g = ctx.createRadialGradient(-m.r * 0.3, -m.r * 0.3, m.r * 0.1, 0, 0, m.r);
+  g.addColorStop(0, '#8a6f5c'); g.addColorStop(0.6, '#5c4034'); g.addColorStop(1, '#3a241c');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  for (let i = 0; i < 9; i++) {
+    const a = (i / 9) * Math.PI * 2;
+    const rr = m.r * (0.82 + 0.18 * Math.sin(i * 2.7 + 1));
+    const px = Math.cos(a) * rr, py = Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(255,140,60,0.55)';
+  ctx.beginPath(); ctx.arc(-m.r * 0.25, -m.r * 0.3, m.r * 0.22, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(m.r * 0.3, m.r * 0.2, m.r * 0.15, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawCoin(c) {
+  const wob = Math.abs(Math.sin(c.bob)) * 0.7 + 0.3;
+  ctx.save();
+  ctx.translate(c.x, c.y); ctx.scale(wob, 1);
+  ctx.shadowColor = '#ffd94d'; ctx.shadowBlur = 16;
+  ctx.fillStyle = '#ffd94d';
+  ctx.beginPath(); ctx.arc(0, 0, c.r, 0, Math.PI * 2); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#c9930a';
+  ctx.beginPath(); ctx.arc(0, 0, c.r * 0.68, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffe98a';
+  ctx.font = 'bold ' + Math.round(c.r * 1.1) + 'px sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('★', 0, 1);
+  ctx.restore();
+}
+
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b0620'); g.addColorStop(0.55, '#12082e'); g.addColorStop(1, '#1c0b3d');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (const s of bgStars) {
+    const a = 0.35 + 0.65 * Math.abs(Math.sin(state.t * s.s + s.p));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#cdd6ff';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // floor glow
+  const fg = ctx.createLinearGradient(0, FLOOR + 30, 0, H);
+  fg.addColorStop(0, 'rgba(123,92,255,0.25)'); fg.addColorStop(1, 'rgba(123,92,255,0)');
+  ctx.fillStyle = fg; ctx.fillRect(0, FLOOR + 30, W, H - FLOOR - 30);
+  ctx.strokeStyle = 'rgba(157,140,255,0.5)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, FLOOR + 34); ctx.lineTo(W, FLOOR + 34); ctx.stroke();
+}
+
+function drawHUD() {
+  ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 30px "JetBrains Mono", monospace';
+  ctx.fillText('SCORE ' + Math.floor(state.score), 22, 20);
+  ctx.fillStyle = '#ffd94d';
+  ctx.font = 'bold 24px "JetBrains Mono", monospace';
+  ctx.fillText('★ ' + state.coins, 22, 58);
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.font = '20px "JetBrains Mono", monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText('BEST ' + state.best, W - 22, 24);
+  ctx.textAlign = 'left';
+}
+
+function drawTitle() {
+  ctx.fillStyle = 'rgba(7,3,18,0.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 64px "JetBrains Mono", monospace';
+  ctx.fillText('STAR', W / 2, 300);
+  ctx.fillText('DODGE', W / 2, 372);
+  ctx.fillStyle = '#9d8cff';
+  ctx.font = '22px "JetBrains Mono", monospace';
+  ctx.fillText('ONE BUTTON. DODGE THE STARS.', W / 2, 480);
+  ctx.fillText('GRAB THE COINS.', W / 2, 512);
+  const pulse = 0.6 + 0.4 * Math.sin(state.t * 4);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#ffd94d';
+  ctx.font = 'bold 26px "JetBrains Mono", monospace';
+  ctx.fillText('TAP TO START', W / 2, 620);
+  ctx.globalAlpha = 1;
+  drawShip(W / 2, FLOOR, Math.sin(state.t * 2) * 0.15, 1.15);
+}
+
+function drawOver() {
+  ctx.fillStyle = 'rgba(7,3,18,0.6)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff5c5c';
+  ctx.font = 'bold 52px "JetBrains Mono", monospace';
+  ctx.fillText('GAME OVER', W / 2, 330);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 30px "JetBrains Mono", monospace';
+  ctx.fillText('SCORE ' + Math.floor(state.score), W / 2, 430);
+  ctx.fillStyle = '#ffd94d';
+  ctx.font = '24px "JetBrains Mono", monospace';
+  ctx.fillText('★ ' + state.coins + ' COINS', W / 2, 478);
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.font = '20px "JetBrains Mono", monospace';
+  ctx.fillText('BEST ' + state.best, W / 2, 520);
+  const pulse = 0.6 + 0.4 * Math.sin(state.t * 4);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 24px "JetBrains Mono", monospace';
+  ctx.fillText('TAP TO PLAY AGAIN', W / 2, 620);
+  ctx.globalAlpha = 1;
+}
+
+function draw() {
+  ctx.save();
+  if (state.shake > 0) {
+    ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+  }
+  drawBackground();
+  for (const c of state.coinsArr) drawCoin(c);
+  for (const m of state.meteors) drawMeteor(m);
+  for (const p of state.parts) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (state.mode !== 'over') drawShip(state.ship.x, FLOOR, state.ship.tilt, 1);
+  for (const f of state.floats) {
+    ctx.globalAlpha = Math.max(0, f.life / 0.8);
+    ctx.fillStyle = '#ffd94d';
+    ctx.font = 'bold 22px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  if (state.mode === 'play') drawHUD();
+  if (state.mode === 'title') drawTitle();
+  if (state.mode === 'over') drawOver();
+  ctx.restore();
+}
+
+// --- input: the one button ---
+function onPress(e) { if (e) e.preventDefault(); flip(); }
+window.addEventListener('pointerdown', onPress);
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowLeft' || e.code === 'ArrowRight') onPress(e);
+});
+
+// demo mode: start playing immediately
+if (DEMO) reset();
+
+// --- main loop ---
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (state.mode === 'play') update(dt);
+  else state.t += dt;
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
